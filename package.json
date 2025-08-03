@@ -1,0 +1,23 @@
+{
+  "name": "dbos-node-starter",
+  "version": "0.0.1",
+  "//": [
+    "DBOS Cloud runs the `build` and `start` scripts and prunes devDependencies before running `start`.",
+    "The `launch` script is used to build and run the application locally in a single command."
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "bun run dist/main.js",
+    "dev": "bun run --watch src/main.ts",
+    "prelaunch": "bun run build",
+    "launch": "bun run start"
+  },
+  "devDependencies": {
+    "@dbos-inc/dbos-cloud": "^3.0.63",
+    "typescript": "^5.8.3"
+  },
+  "dependencies": {
+    "@dbos-inc/dbos-sdk": "^3.0.63",
+    "hono": "^4.8.12"
+  }
+}
