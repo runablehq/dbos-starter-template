@@ -1,33 +1,82 @@
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
-
+import { generateText, hasToolCall, tool, wrapLanguageModel } from "ai";
+import { createOpenAI } from "@ai-sdk/openai";
+import { z } from "zod";
+import { chromium } from "playwright";
 const app = new Hono();
 
-// Welcome to DBOS!
-// This is a template application built with DBOS and Hono.
-// It shows you how to use DBOS to build durable workflows that are resilient to any failure.
+const openai = createOpenAI({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  baseURL: "https://openrouter.ai/api/v1",
+});
 
-const stepsEvent = "steps_event";
+const model = wrapLanguageModel({
+  model: openai.chat("openai/gpt-4.1-mini"),
+  middleware: [
+    {
+      wrapGenerate: async ({ doGenerate, model }) => {
+        const response = await DBOS.runStep(
+          async () => {
+            const json = await doGenerate();
+            return json;
+          },
+          {
+            name: `Calling ${model.modelId}`,
+          }
+        );
+        return response;
+      },
+    },
+  ],
+});
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const wait = tool({
+  name: "wait",
+  description: "Wait for a number of seconds",
+  inputSchema: z.object({
+    seconds: z.number(),
+  }),
+  execute: async ({ seconds }) => {
+    await DBOS.sleepSeconds(seconds);
+    return {
+      output: `Waited for ${seconds} seconds`,
+    };
+  },
+});
 
-async function stepOne() {
-  await sleep(5000);
-  console.log("Completed step 1!");
-}
-
-async function stepTwo() {
-  await sleep(5000);
-  console.log("Completed step 2!");
-}
-
-async function stepThree() {
-  await sleep(5000);
-  console.log("Completed step 3!");
-}
+const scrape = tool({
+  name: "scrape",
+  inputSchema: z.object({
+    url: z.string(),
+  }),
+  execute: async ({ url }) => {
+    const content = await DBOS.runStep(
+      async () => {
+        console.log("Scraping " + url);
+        const num = Math.random();
+        if (num < 0.5) {
+          console.log("Random error");
+          throw new Error("Random error");
+        }
+        const browser = await chromium.launch();
+        const page = await browser.newPage();
+        await page.goto(url);
+        const content = await page.content();
+        await browser.close();
+        return content;
+      },
+      {
+        name: `Scraping ${url}`,
+        retriesAllowed: true,
+        maxAttempts: 3,
+        backoffRate: 0,
+      }
+    );
+    return content;
+  },
+});
 
 // Here is the code for a durable workflow with three steps.
 // DBOS workflows are resilient to any failure--if your program is crashed,
@@ -38,28 +87,45 @@ async function stepThree() {
 // status to the frontend after each step completes, so you can observe what your workflow
 // is doing in real time.
 
-async function exampleWorkflow() {
-  await DBOS.runStep(stepOne);
-  await DBOS.setEvent(stepsEvent, 1);
-  await DBOS.runStep(stepTwo);
-  await DBOS.setEvent(stepsEvent, 2);
-  await DBOS.runStep(stepThree);
-  await DBOS.setEvent(stepsEvent, 3);
+async function RunAgent() {
+  const output = await generateText({
+    model,
+    prompt:
+      "Scrape hackernews front page, wait for 15 seconds, and then scrape show hn page and return the results comparing how many stories are on both pages + summary of the results.",
+    tools: {
+      waitTool: wait,
+      scrapeTool: scrape,
+      done: tool({
+        name: "done",
+        description: "Call this tool when you are done with the output",
+        inputSchema: z.object({
+          output: z.string(),
+        }),
+        execute: async ({ output }) => {
+          return { output };
+        },
+      }),
+    },
+    stopWhen: hasToolCall("done"),
+    toolChoice: "required",
+  });
+  console.log(output);
+  return output;
 }
 
-const ExampleWorkflow = DBOS.registerWorkflow(exampleWorkflow);
+const RunAgentWorkflow = DBOS.registerWorkflow(RunAgent);
 // This endpoint uses DBOS to idempotently launch a durable workflow
 app.get("/workflow/:taskid", async (ctx) => {
   console.log("Starting workflow");
   const taskid = ctx.req.param("taskid");
-  await DBOS.startWorkflow(ExampleWorkflow, { workflowID: taskid })();
+  await DBOS.startWorkflow(RunAgentWorkflow, { workflowID: taskid })();
   ctx.status(200);
 });
 
 // This endpoint retrieves the status of a specific background task.
 app.get("/last_step/:taskid", async (ctx) => {
   const taskid = ctx.req.param("taskid");
-  const step = await DBOS.getEvent(taskid, stepsEvent, 0);
+  const step = await DBOS.getEvent(taskid, "steps_event", 0);
   return new Response(String(step !== null ? step : 0));
 });
 
